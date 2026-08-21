@@ -1,0 +1,36 @@
+{
+  "name": "ultrakinetic-arena-shooter",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "ULTRAKINETIC - high-velocity stylized 3D arena FPS inspired by ULTRAKILL. React + Three.js + Vite.",
+  "scripts": {
+    "dev": "vite --port=3000 --host=0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview",
+    "clean": "rm -rf dist",
+    "lint": "tsc --noEmit",
+    "test:e2e": "playwright test",
+    "test:arena": "tsx test_arena.ts"
+  },
+  "dependencies": {
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "three": "^0.185.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.0",
+    "@tailwindcss/vite": "^4.1.14",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/three": "^0.185.4",
+    "@vitejs/plugin-react": "^5.0.4",
+    "playwright": "^1.56.0",
+    "tailwindcss": "^4.1.14",
+    "tsx": "^4.19.0",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.3"
+  }
+}

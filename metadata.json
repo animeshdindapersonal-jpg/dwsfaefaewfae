@@ -1,0 +1,7 @@
+{
+  "name": "ULTRAKINETIC - 3D Arena Shooter",
+  "description": "A high-velocity, stylized retro-futuristic 3D arena FPS inspired by ULTRAKILL, featuring procedural arenas, floating procedural weapons, dynamic navmesh AI, glitch spawn particle fx, and brutalist aesthetics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+
