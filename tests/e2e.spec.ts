@@ -38,7 +38,7 @@ async function expectNoConsoleProblems(problems: ConsoleProblems) {
 
 /** Starts a run through the real UI (menu button click) and waits for gameplay. */
 async function startGameViaUI(page: Page) {
-  await page.goto('/');
+  await page.goto('./');
   await page.click('#btn-start-game');
   // 600ms glitch transition, then the canvas mounts
   await page.waitForFunction(
@@ -67,7 +67,7 @@ async function waitForMonsters(page: Page) {
 test.describe('Main Menu', () => {
   test('renders stylized menu with all primary actions & zero errors', async ({ page }) => {
     const problems = await attachConsoleGuard(page);
-    await page.goto('/');
+    await page.goto('./');
 
     await expect(page.locator('#btn-start-game')).toBeVisible();
     await expect(page.locator('#btn-arena-setup')).toBeVisible();
@@ -99,7 +99,7 @@ test.describe('Main Menu', () => {
 
   test('arena setup controls drive GameConfig values', async ({ page }) => {
     const problems = await attachConsoleGuard(page);
-    await page.goto('/');
+    await page.goto('./');
     await page.click('#btn-arena-setup');
 
     // Number inputs clamp & update the shown config
