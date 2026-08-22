@@ -116,6 +116,8 @@ export class RailTracer implements Poolable {
 }
 
 // --- 3. Nailgun & Enemy Projectiles ---
+export type ProjectileKind = 'BULLET' | 'ROCKET' | 'GRENADE' | 'C4';
+
 export class FastProjectile implements Poolable {
   public isActive = false;
   public mesh: THREE.Mesh;
@@ -125,6 +127,8 @@ export class FastProjectile implements Poolable {
   public isHostile = false;
   public life = 0;
   public maxLife = 3.0;
+  public kind: ProjectileKind = 'BULLET';
+  public stuck = false; // C4 charges stop in place until remotely detonated
 
   constructor() {
     const geo = new THREE.CylinderGeometry(0.04, 0.04, 0.5, 6);
@@ -136,6 +140,8 @@ export class FastProjectile implements Poolable {
 
   public reset() {
     this.life = 0;
+    this.kind = 'BULLET';
+    this.stuck = false;
     this.mesh.visible = false;
   }
 
@@ -145,15 +151,22 @@ export class FastProjectile implements Poolable {
     speed: number,
     dmg: number,
     isHostile = false,
-    color = 0xffaa00
+    color = 0xffaa00,
+    scale = 1,
+    kind: ProjectileKind = 'BULLET',
+    maxLife = 3.0
   ) {
     this.position.copy(pos);
     this.velocity.copy(dir).multiplyScalar(speed);
     this.damage = dmg;
     this.isHostile = isHostile;
+    this.kind = kind;
+    this.stuck = false;
+    this.maxLife = maxLife;
     this.mesh.position.copy(pos);
     this.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
     (this.mesh.material as THREE.MeshBasicMaterial).color.setHex(color);
+    this.mesh.scale.setScalar(scale);
     this.mesh.visible = true;
     this.life = 0;
   }
@@ -162,8 +175,15 @@ export class FastProjectile implements Poolable {
     if (!this.isActive || !this.mesh.visible) return false;
 
     this.life += dt;
-    this.position.addScaledVector(this.velocity, dt);
-    this.mesh.position.copy(this.position);
+    if (!this.stuck) {
+      this.position.addScaledVector(this.velocity, dt);
+      this.mesh.position.copy(this.position);
+      // Grenades follow a simple fake arc for throw feel
+      if (this.kind === 'GRENADE') {
+        this.velocity.y -= 22 * dt;
+        this.mesh.rotation.x += dt * 8;
+      }
+    }
 
     return this.life >= this.maxLife;
   }
@@ -198,7 +218,7 @@ export class ParticleFXManager {
     }, 40);
   }
 
-  public spawnBloodExplosion(pos: THREE.Vector3, count = 16) {
+  public spawnBloodExplosion(pos: THREE.Vector3, count = 16, colorOverride?: number) {
     for (let i = 0; i < count; i++) {
       const gib = this.gibPool.get();
       const vel = new THREE.Vector3(
@@ -206,8 +226,12 @@ export class ParticleFXManager {
         Math.random() * 12 + 4,
         (Math.random() - 0.5) * 14
       );
-      const isBright = Math.random() > 0.4;
-      gib.spawn(pos, vel, isBright ? 0xff0033 : 0x880011);
+      if (colorOverride !== undefined) {
+        gib.spawn(pos, vel, Math.random() > 0.5 ? colorOverride : 0x333344);
+      } else {
+        const isBright = Math.random() > 0.4;
+        gib.spawn(pos, vel, isBright ? 0xff0033 : 0x880011);
+      }
     }
   }
 
@@ -222,10 +246,13 @@ export class ParticleFXManager {
     speed: number,
     dmg: number,
     isHostile = false,
-    color = 0xffaa00
+    color = 0xffaa00,
+    scale = 1,
+    kind: ProjectileKind = 'BULLET',
+    maxLife = 3.0
   ) {
     const proj = this.projectilePool.get();
-    proj.spawn(pos, dir, speed, dmg, isHostile, color);
+    proj.spawn(pos, dir, speed, dmg, isHostile, color, scale, kind, maxLife);
   }
 
   public update(dt: number) {

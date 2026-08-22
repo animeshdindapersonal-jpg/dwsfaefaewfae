@@ -42,7 +42,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
     initialMonstersCount: 15, // Configurable integer value (monsters per wave)
     monsterScalingPerWave: 1.25,
     difficulty: 'STANDARD',
-    arenaBiome: 'BRUTALIST',
+    arenaBiome: 'AUTO',
   });
 
   const handleStart = () => {
@@ -314,7 +314,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               <div className="p-4 bg-[#141420] border border-neutral-700 space-y-3">
                 <label className="font-bold text-sm text-neutral-200 uppercase block">Procedural Biome</label>
                 <div className="grid grid-cols-2 gap-2">
-                  {(['BRUTALIST', 'CYBER_VOID', 'BLOOD_FORGE', 'NEON_MATRIX'] as const).map((biome) => (
+                  {(['AUTO', 'FLOATING_ISLES', 'TITAN_YARD', 'HELIX_RING', 'MAGMA_SPINE', 'GLASS_LABYRINTH'] as const).map((biome) => (
                     <button
                       key={biome}
                       type="button"

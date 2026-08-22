@@ -456,6 +456,47 @@ class AudioEngineClass {
     osc.stop(t + 0.4);
   }
 
+  public playSapperArm() {
+    this.init();
+    if (!this.ctx || !this.sfxGain) return;
+    const t = this.ctx.currentTime;
+
+    // Rising warning beep pair (creeper-style arm)
+    for (let i = 0; i < 2; i++) {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(620 + i * 240, t + i * 0.14);
+      osc.frequency.linearRampToValueAtTime(980 + i * 260, t + i * 0.14 + 0.1);
+      gain.gain.setValueAtTime(0.22, t + i * 0.14);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + i * 0.14 + 0.12);
+      osc.connect(gain);
+      gain.connect(this.sfxGain);
+      osc.start(t + i * 0.14);
+      osc.stop(t + i * 0.14 + 0.13);
+    }
+  }
+
+  public playBigExplosion() {
+    this.init();
+    if (!this.ctx || !this.sfxGain) return;
+    const t = this.ctx.currentTime;
+
+    this.playNoisePunch(t, 0.5, 0.8);
+
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(120, t);
+    osc.frequency.exponentialRampToValueAtTime(24, t + 0.5);
+    gain.gain.setValueAtTime(0.7, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
+    osc.connect(gain);
+    gain.connect(this.sfxGain);
+    osc.start(t);
+    osc.stop(t + 0.6);
+  }
+
   public playStyleRankUp() {
     this.init();
     if (!this.ctx || !this.sfxGain) return;

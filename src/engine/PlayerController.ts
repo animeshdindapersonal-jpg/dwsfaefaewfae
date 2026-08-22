@@ -25,6 +25,7 @@ export class PlayerController {
   // Stats
   public health = 100;
   public maxHealth = 100;
+  public absorbShield = 0; // overshield pool (crate loot) consumed before HP
   public stamina = 300; // 3 Dash bars (100 per dash)
   public maxStamina = 300;
   public score = 0;
@@ -137,7 +138,10 @@ export class PlayerController {
     return this.stamina >= 100 && this.dashCooldownTimer <= 0 && !this.isDashing;
   }
 
+  public dashCount = 0; // brain instrumentation
+
   public triggerDash() {
+    this.dashCount++;
     this.isDashing = true;
     this.dashTimer = this.dashDuration;
     this.dashCooldownTimer = this.dashCooldown;
@@ -194,13 +198,22 @@ export class PlayerController {
   public takeDamage(dmg: number) {
     if (this.isDashing) return; // Invulnerability frames during dash!
 
-    this.health = Math.max(0, this.health - dmg);
+    // Overshield soaks damage first
+    let remaining = dmg;
+    if (this.absorbShield > 0) {
+      const soaked = Math.min(this.absorbShield, remaining);
+      this.absorbShield -= soaked;
+      remaining -= soaked;
+    }
+    if (remaining > 0) {
+      this.health = Math.max(0, this.health - remaining);
+    }
     this.addScreenShake(0.5);
     if (this.onTakeDamage) this.onTakeDamage(this.health);
   }
 
   // --- Main Update Loop ---
-  public update(dt: number, colliders: BoundingBox[], jumpPads: JumpPad[]) {
+  public update(dt: number, colliders: BoundingBox[], jumpPads: JumpPad[], hasGroundPlane = true) {
     // Hitstop kinetic freeze-frame
     if (this.hitstopTimer > 0) {
       this.hitstopTimer -= dt;
@@ -235,7 +248,9 @@ export class PlayerController {
     const isMoving = inputDir.lengthSq() > 0.01;
 
     if (!this.isDashing) {
-      const currentSpeed = this.isSliding ? this.slideSpeed : this.moveSpeed;
+      // PULSE CHARGE trade-off: charging slows movement by 15%
+      const chargeSlow = this.weaponSystem.isCharging() ? 0.85 : 1.0;
+      const currentSpeed = (this.isSliding ? this.slideSpeed : this.moveSpeed) * chargeSlow;
 
       if (this.isGrounded) {
         if (isMoving) {
@@ -289,7 +304,7 @@ export class PlayerController {
     }
 
     // Resolve Player Collision with Static AABB Geometry
-    this.resolveCollisions(dt, colliders);
+    this.resolveCollisions(dt, colliders, hasGroundPlane);
 
     // Camera Orientation
     const shakeOffsetX = (Math.random() - 0.5) * this.screenShakeIntensity * 0.08;
@@ -339,25 +354,29 @@ export class PlayerController {
 
     if (move.lengthSq() > 0.01) {
       move.normalize();
-      // Rotate by player yaw
+      // BUGFIX (inverted controls): three.js camera forward at rotation.y = yaw
+      // is f = (-sin yaw, -cos yaw) and right is r = (cos yaw, -sin yaw).
+      // The old code used (x·cos − z·sin, x·sin + z·cos), which mirrors the
+      // basis across the facing axis — W/S fully inverted once the player
+      // turned to face ±X. Correct mixing (world dir = r·x + f·(−z)):
+      //   dirX =  x·cos + z·sin
+      //   dirZ = −x·sin + z·cos
       const rotY = this.yaw;
       const cos = Math.cos(rotY);
       const sin = Math.sin(rotY);
       return new THREE.Vector3(
-        move.x * cos - move.z * sin,
+        move.x * cos + move.z * sin,
         0,
-        move.x * sin + move.z * cos
+        -move.x * sin + move.z * cos
       );
     }
     return move;
   }
 
   // --- Strict AABB Static Collisions without Clipping ---
-  private resolveCollisions(dt: number, colliders: BoundingBox[]) {
-    // BUGFIX: anti-tunneling substeps. At dash speed (42 u/s) a single 50ms frame
-    // moves the player ~2.1m - more than a wall's thickness - which let players
-    // clip straight through perimeter walls. We now integrate movement in
-    // sub-steps of at most 0.4m so collision tests can never be skipped over.
+  private resolveCollisions(dt: number, colliders: BoundingBox[], hasGroundPlane: boolean) {
+    // BUGFIX (v1): anti-tunneling substeps. At dash speed (42 u/s) a single
+    // 50ms frame moves the player ~2.1m - more than a wall's thickness.
     const maxDisp = Math.max(
       Math.abs(this.velocity.x),
       Math.abs(this.velocity.y),
@@ -367,46 +386,50 @@ export class PlayerController {
     const subDt = dt / steps;
 
     for (let step = 0; step < steps; step++) {
-      this.resolveCollisionsSubstep(subDt, colliders);
+      this.resolveCollisionsSubstep(subDt, colliders, hasGroundPlane);
     }
   }
 
-  private resolveCollisionsSubstep(dt: number, colliders: BoundingBox[]) {
+  private resolveCollisionsSubstep(dt: number, colliders: BoundingBox[], hasGroundPlane: boolean) {
     const playerRadius = 0.5;
     const playerHeight = this.isSliding ? 1.0 : 1.8;
 
-    // 1. Move X
+    // 1. Move X (with stair step-up for low ledges)
     this.position.x += this.velocity.x * dt;
     for (const col of colliders) {
       if (
-        this.position.y < col.maxY &&
+        this.position.y < col.maxY - 0.01 &&
         this.position.y + playerHeight > col.minY &&
         this.position.z + playerRadius > col.minZ &&
         this.position.z - playerRadius < col.maxZ
       ) {
         if (this.velocity.x > 0 && this.position.x + playerRadius > col.minX && this.position.x < col.minX) {
+          if (this.tryStepUp(col)) continue;
           this.position.x = col.minX - playerRadius;
           this.velocity.x = 0;
         } else if (this.velocity.x < 0 && this.position.x - playerRadius < col.maxX && this.position.x > col.maxX) {
+          if (this.tryStepUp(col)) continue;
           this.position.x = col.maxX + playerRadius;
           this.velocity.x = 0;
         }
       }
     }
 
-    // 2. Move Z
+    // 2. Move Z (with stair step-up)
     this.position.z += this.velocity.z * dt;
     for (const col of colliders) {
       if (
-        this.position.y < col.maxY &&
+        this.position.y < col.maxY - 0.01 &&
         this.position.y + playerHeight > col.minY &&
         this.position.x + playerRadius > col.minX &&
         this.position.x - playerRadius < col.maxX
       ) {
         if (this.velocity.z > 0 && this.position.z + playerRadius > col.minZ && this.position.z < col.minZ) {
+          if (this.tryStepUp(col)) continue;
           this.position.z = col.minZ - playerRadius;
           this.velocity.z = 0;
         } else if (this.velocity.z < 0 && this.position.z - playerRadius < col.maxZ && this.position.z > col.maxZ) {
+          if (this.tryStepUp(col)) continue;
           this.position.z = col.maxZ + playerRadius;
           this.velocity.z = 0;
         }
@@ -417,8 +440,9 @@ export class PlayerController {
     this.position.y += this.velocity.y * dt;
     this.isGrounded = false;
 
-    // Ground floor at y = 0
-    if (this.position.y <= 0) {
+    // Ground floor only exists on ground-plane arenas. On floating-island
+    // maps there is nothing below the islands - you fall into the void.
+    if (hasGroundPlane && this.position.y <= 0) {
       this.position.y = 0;
       this.velocity.y = 0;
       this.isGrounded = true;
@@ -447,5 +471,21 @@ export class PlayerController {
         }
       }
     }
+  }
+
+  /**
+   * Stair step-up: if the obstruction is a low ledge (<= 0.55m above the
+   * feet) and we're not launching upward, climb onto it instead of blocking.
+   * This makes every stepped staircase in the generated arenas walkable.
+   */
+  private tryStepUp(col: BoundingBox): boolean {
+    const stepHeight = col.maxY - this.position.y;
+    if (stepHeight > 0 && stepHeight <= 0.55 && this.velocity.y <= 0.1) {
+      this.position.y = col.maxY + 0.001;
+      this.isGrounded = true;
+      this.doubleJumpAvailable = true;
+      return true;
+    }
+    return false;
   }
 }

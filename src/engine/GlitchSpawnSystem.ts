@@ -81,8 +81,15 @@ export class GlitchSpawnEffect implements Poolable {
     this.timer = 0;
     this.hasSpawned = false;
 
-    // Color code based on enemy type
-    const color = type === MonsterType.TITAN ? 0xff0044 : type === MonsterType.GUNNER ? 0x00f0ff : 0xffaa00;
+    // Color code based on chassis
+    const color =
+      type === MonsterType.TITAN ? 0xff0044
+      : type === MonsterType.GUNNER ? 0x00f0ff
+      : type === MonsterType.SAPPER ? 0x99ff00
+      : type === MonsterType.QUEEN ? 0xcc66ff
+      : type === MonsterType.WYVERN ? 0xff6600
+      : type === MonsterType.BABY ? 0xff88bb
+      : 0xffaa00;
     (this.wireCube.material as THREE.LineBasicMaterial).color.setHex(color);
     this.light.color.setHex(color);
 

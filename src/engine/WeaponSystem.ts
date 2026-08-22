@@ -53,6 +53,51 @@ export const WEAPON_REGISTRY: Record<WeaponType, WeaponData> = {
     altFireCooldown: 4.0,
     description: 'High-RPM mag-rail firing hyper-dense tungsten spikes.',
   },
+  [WeaponType.PULSE_RPG]: {
+    type: WeaponType.PULSE_RPG,
+    name: 'PULSE RPG',
+    damage: 90, // + splash
+    fireRate: 0.9,
+    range: 120,
+    spread: 0.008,
+    pelletCount: 1,
+    ammoCost: 1, // consumed from the charge pool (crates)
+    isAutomatic: false,
+    isHitscan: false,
+    projectileSpeed: 38,
+    altFireCooldown: 1.4,
+    description: 'Crate weapon - hyperkinetic rocket with concussive splash.',
+  },
+  [WeaponType.PLASMA_GRENADE]: {
+    type: WeaponType.PLASMA_GRENADE,
+    name: 'PLASMA GRENADE',
+    damage: 75, // + splash
+    fireRate: 1.2,
+    range: 60,
+    spread: 0.01,
+    pelletCount: 1,
+    ammoCost: 1,
+    isAutomatic: false,
+    isHitscan: false,
+    projectileSpeed: 18,
+    altFireCooldown: 1.0,
+    description: 'Crate weapon - arcing plasma core, wide blast on impact.',
+  },
+  [WeaponType.C4_CHARGE]: {
+    type: WeaponType.C4_CHARGE,
+    name: 'SCI-FI C4',
+    damage: 130, // + big splash, remote detonation on F
+    fireRate: 1.4,
+    range: 45,
+    spread: 0.006,
+    pelletCount: 1,
+    ammoCost: 1,
+    isAutomatic: false,
+    isHitscan: false,
+    projectileSpeed: 16,
+    altFireCooldown: 0.8,
+    description: 'Crate weapon - sticky mag-charge. Press F to detonate.',
+  },
 };
 
 export class WeaponSystem {
@@ -86,6 +131,19 @@ export class WeaponSystem {
   // BUGFIX: alt-fire previously had NO cooldown enforcement at all - the registry
   // values existed but were never checked, allowing infinite charge-shot/grenade spam.
   private lastAltFireTime = -999;
+
+  // ---- PULSE CHARGE system (hold RMB: up to x13 damage on any weapon) ----
+  private chargeStartTime = -1;
+  private chargeActive = false;
+  private autoReleased = false;
+  private static readonly CHARGE_FULL_SECONDS = 1.1;
+  private static readonly CHARGE_MAX_HOLD = 2.0;
+  private static readonly TAP_SECONDS = 0.22;
+
+  // Weapon modifier chips (crate loot)
+  public chipFireRate = 1.0;
+  public chipChargeSpeed = 1.0;
+  public chipSpread = 1.0;
 
   constructor() {
     this.weaponGroup = new THREE.Group();
@@ -222,8 +280,19 @@ export class WeaponSystem {
     return group;
   }
 
+  /** Availability gate (crate weapons require charges; wired by GameDirector). */
+  private availabilityCheck: ((type: WeaponType) => boolean) | null = null;
+
+  public setAvailabilityCheck(fn: (type: WeaponType) => boolean) {
+    this.availabilityCheck = fn;
+  }
+
   public switchWeapon(type: WeaponType) {
     if (this.activeWeaponType === type || this.isSwitching) return;
+    if (this.availabilityCheck && !this.availabilityCheck(type)) {
+      AudioEngine.playUIClick();
+      return; // e.g. no crate ammo for this slot
+    }
     this.activeWeaponType = type;
     this.isSwitching = true;
     this.switchTimer = 0;
@@ -251,7 +320,56 @@ export class WeaponSystem {
   public canFire(): boolean {
     const now = performance.now() / 1000;
     const config = WEAPON_REGISTRY[this.activeWeaponType];
-    return now - this.lastFireTime >= 1.0 / config.fireRate && !this.isSwitching;
+    const rate = config.fireRate * this.chipFireRate;
+    return now - this.lastFireTime >= 1.0 / rate && !this.isSwitching && !this.chargeActive;
+  }
+
+  /* ------------------------- PULSE CHARGE (RMB hold) ------------------------- */
+
+  /** Called on right-mouse DOWN. Quick taps fall through to legacy alt-fire. */
+  public beginCharge(): void {
+    if (this.chargeActive) return;
+    this.chargeActive = true;
+    this.autoReleased = false;
+    this.chargeStartTime = performance.now() / 1000;
+  }
+
+  /** Current charge 0..1 (chip-accelerated). */
+  public getChargeLevel(): number {
+    if (!this.chargeActive) return 0;
+    const held = (performance.now() / 1000) - this.chargeStartTime;
+    return Math.min(1, (held * this.chipChargeSpeed) / WeaponSystem.CHARGE_FULL_SECONDS);
+  }
+
+  public isCharging(): boolean {
+    return this.chargeActive;
+  }
+
+  /** True when the hold exceeded the safety limit - fire at max charge. */
+  public shouldAutoRelease(): boolean {
+    if (!this.chargeActive || this.autoReleased) return false;
+    const held = (performance.now() / 1000) - this.chargeStartTime;
+    if (held * this.chipChargeSpeed >= WeaponSystem.CHARGE_MAX_HOLD) {
+      this.autoReleased = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Called on right-mouse UP. Returns the resolved outcome:
+   *  - tap: kind = 'ALT_FIRE' (legacy alt-fire behavior)
+   *  - hold: kind = 'CHARGED', multiplier = 1 + 12 * charge (=> x13 at full)
+   */
+  public endCharge(): { kind: 'ALT_FIRE' | 'CHARGED'; multiplier: number } {
+    if (!this.chargeActive) return { kind: 'ALT_FIRE', multiplier: 1 };
+    const held = (performance.now() / 1000) - this.chargeStartTime;
+    this.chargeActive = false;
+    if (held <= WeaponSystem.TAP_SECONDS) {
+      return { kind: 'ALT_FIRE', multiplier: 1 };
+    }
+    const charge = Math.min(1, (held * this.chipChargeSpeed) / WeaponSystem.CHARGE_FULL_SECONDS);
+    return { kind: 'CHARGED', multiplier: 1 + 12 * charge };
   }
 
   /** BUGFIX: enforced per-weapon alt-fire cooldown (see WEAPON_REGISTRY.altFireCooldown). */
@@ -261,9 +379,20 @@ export class WeaponSystem {
     return now - this.lastAltFireTime >= config.altFireCooldown && !this.isSwitching;
   }
 
+  /** Effective spread after chips (crate loot). */
+  public getEffectiveSpread(base: number): number {
+    return base * this.chipSpread;
+  }
+
   /** Full reset used when restarting the game from the Game Over screen. */
   public reset() {
     this.activeWeaponType = WeaponType.PIERCER_REVOLVER;
+    this.chargeActive = false;
+    this.autoReleased = false;
+    this.chargeStartTime = -1;
+    this.chipFireRate = 1.0;
+    this.chipChargeSpeed = 1.0;
+    this.chipSpread = 1.0;
     this.isSwitching = false;
     this.switchTimer = 0;
     this.lastFireTime = 0;
@@ -314,6 +443,13 @@ export class WeaponSystem {
     isSliding: boolean,
     speedRatio: number
   ) {
+    // 0. PULSE CHARGE visuals: gun spins up & vibrates while charging
+    if (this.chargeActive) {
+      const lvl = this.getChargeLevel();
+      this.weaponGroup.rotation.z += dt * (4 + lvl * 26);
+      this.currentPos.x += Math.sin(performance.now() * 0.09) * 0.004 * lvl;
+    }
+
     // 1. Weapon Switch Animation
     if (this.isSwitching) {
       this.switchTimer += dt * 6;

@@ -18,20 +18,35 @@ interface GridNode {
   parent: GridNode | null;
 }
 
+export interface BakeOptions {
+  /** Tall obstacles that block navigation (defaults to all colliders). */
+  blockers?: BoundingBox[];
+  /** Walkable tops; when provided, a node is walkable only if one supports it. */
+  supports?: BoundingBox[];
+}
+
 export class NavMeshGrid {
   private grid: Map<string, GridNode> = new Map();
   private nodeSpacing = 2.0; // 2m grid resolution for crisp pathing
   private bounds = { minX: -26, maxX: 26, minZ: -26, maxZ: 26 };
   private colliders: BoundingBox[] = [];
+  private supports: BoundingBox[] | null = null;
 
-  public bake(colliders: BoundingBox[], bounds: { minX: number; maxX: number; minZ: number; maxZ: number }) {
+  public bake(
+    colliders: BoundingBox[],
+    bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+    opts?: BakeOptions
+  ) {
     this.grid.clear();
-    this.colliders = colliders;
+    this.colliders = opts?.blockers ?? colliders;
+    this.supports = opts?.supports ?? null;
     this.bounds = bounds;
 
     for (let x = bounds.minX; x <= bounds.maxX; x += this.nodeSpacing) {
       for (let z = bounds.minZ; z <= bounds.maxZ; z += this.nodeSpacing) {
-        const walkable = !this.isPointBlocked(x, z, 0.8);
+        const walkable =
+          !this.isPointBlocked(x, z, 0.8) &&
+          (this.supports === null || this.isPointSupported(x, z, 0.6));
         const key = this.getKey(x, z);
         this.grid.set(key, {
           x,
@@ -45,6 +60,35 @@ export class NavMeshGrid {
         });
       }
     }
+  }
+
+  /** True if any support top covers the point (islands / platforms). */
+  public isPointSupported(x: number, z: number, radius = 0.6): boolean {
+    if (!this.supports) return true;
+    for (const s of this.supports) {
+      if (
+        x + radius >= s.minX &&
+        x - radius <= s.maxX &&
+        z + radius >= s.minZ &&
+        z - radius <= s.maxZ
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** True when this bake carries support data (island-style arenas). */
+  public hasSupportData(): boolean {
+    return this.supports !== null;
+  }
+
+  /** Grid lookup used by ground monsters to avoid stepping into the void. */
+  public isWalkable(x: number, z: number): boolean {
+    const snapX = Math.round(x / this.nodeSpacing) * this.nodeSpacing;
+    const snapZ = Math.round(z / this.nodeSpacing) * this.nodeSpacing;
+    const node = this.grid.get(this.getKey(snapX, snapZ));
+    return node ? node.walkable : false;
   }
 
   public isPointBlocked(x: number, z: number, radius = 0.8): boolean {

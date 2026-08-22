@@ -21,7 +21,11 @@ object-pooled everything, and a fully procedural Web Audio soundtrack.
 | **WASD / Arrows** | Move |
 | **Mouse** | Look (pointer-locked) |
 | **Left Click** | Fire (hold for full-auto nailgun) |
-| **Right Click** | Alt-Fire (charge shot / core grenade / stake burst) |
+| **Right Click (tap)** | Alt-Fire (charge shot / core grenade / stake burst) |
+| **Right Click (HOLD)** | **PULSE CHARGE - up to x13 damage on any weapon** |
+| **F** | Detonate Sci-Fi C4 charges |
+| **G** | Summon friendly ANGEL allies (gift charges) |
+| **4 / 5 / 6** | Crate weapons (Pulse RPG / Plasma Grenade / C4) |
 | **Shift** | Dash (i-frames, 3 charges) |
 | **Space** | Jump / Double Jump |
 | **Ctrl / C** | Power Slide |
@@ -42,6 +46,25 @@ object-pooled everything, and a fully procedural Web Audio soundtrack.
 - **Procedural Arenas** — 4 archetypes (center platform / catwalk cross / bunkers /
   monolith ring) + scattered pillars & jump pads, regenerated **every wave**, with
   GPU resource disposal on teardown and instant navmesh re-bake.
+- **Generative Map Engine 2.0** — every arena is composed by a seeded grammar
+  (5 environment classes incl. bright open **FLOATING_ISLES** with no walls: fall off
+  and the void recalls you; super-jump pads fly you island to island). A persisted
+  novelty ledger guarantees **no layout ever repeats**.
+- **GenomeForge monsters** — no precrafted types: every spawn is a seeded assembly of
+  chassis role (rusher / marksman / brute / flyer / creeper-sapper / brood queen +
+  babies), body plan, palette, stats and behavior alleles on an articulated,
+  procedurally animated rig.
+- **Python AI brain (PyScript)** — a real tactical core (`ai/brain.py`) models your
+  playstyle (dash rate, preferred range, weapon affinity), picks counter-doctrines,
+  biases spawns/loot, and its decisions render in the **telepathy intercept feed** —
+  grounded messages, never flavor text. Falls back to an identical TypeScript brain
+  offline.
+- **Supply crates** — airdropped armor crates with RPGs, remote-detonation C4,
+  plasma grenades, medkits, overshields, weapon chips and angel gifts.
+- **Angel allies** — summon flying warriors that fight for you; monsters track real
+  threat and will genuinely retarget them.
+- **Smooth wave glitch transitions** — reality de-rez, arena voxel collapse and
+  re-materialization between waves (zero long frames).
 - **Wave Spawner** — endless waves scaled by your menu config; spawns are telegraphed by a
   0.5s neon **glitch flash** (wire cube, scan rings, strobing light) before the monster materializes.
 - **AI Monsters** — FSM (Idle/Chase/Attack/Flinch/Die), A* grid navmesh pathfinding with
@@ -64,7 +87,7 @@ npm run test:e2e   # full Playwright E2E suite (Chromium, production build)
 
 ### E2E Test Suite (`tests/e2e.spec.ts`)
 
-13 Playwright tests cover the entire loop — menu, arena config, spawning, combat,
+23 Playwright tests cover the entire loop — menu, arena config, spawning, combat,
 wave transitions, death/retry, performance smoke — and pin regressions for every bug
 fixed in this revision:
 

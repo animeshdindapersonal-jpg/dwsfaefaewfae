@@ -70,7 +70,7 @@ export default function App() {
     initialMonstersCount: 15,
     monsterScalingPerWave: 1.25,
     difficulty: 'STANDARD',
-    arenaBiome: 'BRUTALIST',
+    arenaBiome: 'AUTO',
   });
 
   const updateAudio = (settings: Partial<AudioSettings>) => {

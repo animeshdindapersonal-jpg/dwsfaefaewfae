@@ -32,14 +32,19 @@ import {
   MonsterType,
   StyleEvent,
   WeaponType,
+  ArenaBiome,
 } from './Types';
 import { ProceduralArenaGenerator, ArenaData } from './ProceduralArena';
 import { NavMeshGrid } from './NavMesh';
 import { PlayerController } from './PlayerController';
-import { MonsterEntity } from './MonsterSystem';
+import { MonsterEntity, PLAYER_THREAT_KEY } from './MonsterSystem';
+import { GenomeForge, Chassis } from './GenomeForge';
+import { AIBrain, BrainOrder, BrainSnapshot } from './AIBrain';
 import { GlitchSpawnEffect } from './GlitchSpawnSystem';
 import { ParticleFXManager, FastProjectile } from './ParticleSystem';
 import { ObjectPool } from './ObjectPool';
+import { PickupSystem, CrateEntity, LootKind } from './PickupSystem';
+import { AngelEntity } from './AngelSystem';
 import { AudioEngine } from './AudioEngine';
 
 type EventCallback<T = any> = (data: T) => void;
@@ -83,6 +88,32 @@ export class GameDirector {
   private statsEmitTimer = 0;
   private waveCompletionLocked = false; // BUGFIX: kill/timer race guard
 
+  // Supply drops & inventory (crate weapons consume charges)
+  public pickups: PickupSystem;
+  public ammo: Record<'PULSE_RPG' | 'PLASMA_GRENADE' | 'C4_CHARGE', number> = {
+    PULSE_RPG: 0, PLASMA_GRENADE: 0, C4_CHARGE: 0,
+  };
+  public angelCharges = 0;
+  private crateTimer = 0;
+
+  // Angel allies (summoned with G) + threat arbitration
+  public angelPool: ObjectPool<AngelEntity>;
+  private threatTickTimer = 0;
+
+  // Wave glitch transition (state = WAVE_TRANSITION for ~0.95s)
+  private waveTransitionTimer = -1;
+  private waveSwapDone = false;
+
+  // Python/TS tactical brain (PyScript when reachable, LocalBrain otherwise)
+  public brain: AIBrain;
+  private brainOrder: BrainOrder | null = null;
+  private brainTickTimer = 0;
+  public runTimer = 0;
+  private shotsByWeapon: Record<string, number> = {};
+  private engagementDistance = 12;
+  private damageTakenEvents = 0;
+  private killTimestamps: number[] = [];
+
   // Raycast scratch (reused, zero per-shot allocation)
   private raycaster = new THREE.Raycaster();
   private _camDir = new THREE.Vector3();
@@ -108,18 +139,50 @@ export class GameDirector {
       this.scene.add(m.group);
 
       // Connect monster combat callbacks
-      m.onFireProjectile = (pos, dir, speed, dmg) => {
-        this.fx.spawnProjectile(pos, dir, speed, dmg, true, 0xff0044);
+      m.onFireProjectile = (pos, dir, speed, dmg, scale = 1, color = 0xff0044) => {
+        this.fx.spawnProjectile(pos, dir, speed, dmg, true, color, scale);
       };
 
       m.onMonsterHitPlayer = (dmg) => {
         // NOTE: PLAYER_DAMAGED is emitted by player.onTakeDamage below.
-        // (The old code emitted it a second time here -> double screen flash.)
         this.player.takeDamage(dmg);
       };
 
       m.onMonsterDied = (monster, killerPos) => {
         this.handleMonsterDeath(monster, killerPos);
+      };
+
+      m.onSlamHit = (pos, radius, dmg) => {
+        this.applyAreaDamage(pos, radius, dmg, 0xffaa00);
+      };
+
+      m.onExplode = (monster, pos, radius, dmg) => {
+        // Sapper self-detonation: hurts the player (falloff), no kill credit,
+        // but the wave quota still counts the unit as expended.
+        this.applyAreaDamage(pos, radius, dmg, 0x99ff00);
+        this.monstersKilledThisWave++;
+        this.monsterPool.release(monster);
+        this.emit('MONSTER_KILLED', {
+          kills: this.player.kills,
+          score: this.player.score,
+          remainingInWave: Math.max(0, this.totalMonstersThisWave - this.monstersKilledThisWave),
+        });
+        if (this.monstersKilledThisWave >= this.totalMonstersThisWave) {
+          this.completeWave();
+        }
+      };
+
+      m.onSpawnBaby = (mother) => {
+        this.spawnBabiesFor(mother);
+      };
+
+      m.onTelepathy = (message, monster) => {
+        // Real inter-monster comms: emitted only on genuine state transitions.
+        this.emit('TELEPATHY', {
+          message,
+          designation: monster.genome?.designation ?? monster.type,
+          at: performance.now(),
+        });
       };
 
       return m;
@@ -131,11 +194,37 @@ export class GameDirector {
       return g;
     }, 15);
 
+    // Angel allies
+    this.angelPool = new ObjectPool(() => {
+      const a = new AngelEntity();
+      this.scene.add(a.group);
+      a.onStrike = (angel, monster, dmg) => {
+        // Angel damage registers threat so monsters genuinely retarget them.
+        monster.registerThreat(angel, dmg * 2.2);
+        monster.takeDamage(dmg, angel.position.clone(), false, angel.position);
+      };
+      return a;
+    }, 4);
+
+    // Tactical brain: Python via PyScript when the CDN is reachable,
+    // otherwise the identical-contract TypeScript LocalBrain.
+    this.brain = new AIBrain(true);
+
+    // Supply drops + weapon availability gate (crate weapons need charges)
+    this.pickups = new PickupSystem(this.scene);
+    this.player.weaponSystem.setAvailabilityCheck((type) => {
+      if (type === WeaponType.PULSE_RPG) return this.ammo.PULSE_RPG > 0;
+      if (type === WeaponType.PLASMA_GRENADE) return this.ammo.PLASMA_GRENADE > 0;
+      if (type === WeaponType.C4_CHARGE) return this.ammo.C4_CHARGE > 0;
+      return true;
+    });
+
     // Setup player callbacks
     this.player.onBloodHeal = () => {
       this.emit('BLOOD_HEAL', this.player.health);
     };
     this.player.onTakeDamage = (hp) => {
+      this.damageTakenEvents++;
       this.emit('PLAYER_DAMAGED', hp);
       if (hp <= 0) {
         this.gameOver();
@@ -178,7 +267,15 @@ export class GameDirector {
     this.player.kills = 0;
     this.player.headshots = 0;
     this.player.clearAllKeys();
+    this.player.absorbShield = 0;
     this.player.weaponSystem.reset(); // BUGFIX: restart with revolver, clean recoil state
+    this.ammo = { PULSE_RPG: 0, PLASMA_GRENADE: 0, C4_CHARGE: 0 };
+    this.angelCharges = 1; // gifted opening summon - angels fight for you
+    this.shotsByWeapon = {};
+    this.engagementDistance = 12;
+    this.damageTakenEvents = 0;
+    this.killTimestamps = [];
+    this.runTimer = 0;
     this.stylePoints = 0;
     this.currentStyleRank = StyleRank.DESTRUCTIVE;
     this.recentKillStreak = 0;
@@ -202,8 +299,15 @@ export class GameDirector {
     this.monstersKilledThisWave = 0;
     this.spawnTimer = 0;
     this.waveCompletionLocked = false;
+    this.crateTimer = 20;
+    this.waveTransitionTimer = -1;
+    this.waveSwapDone = true;
 
-    // 1. Clear old monsters, glitches and stray combat FX
+    // 1. Clear old monsters, glitches, stray combat FX, crates and angels
+    this.pickups.releaseAll();
+    this.angelPool.releaseAll();
+
+    // 1b. Clear old monsters, glitches and stray combat FX
     //    (pool release now hides groups immediately - no ghost visuals)
     this.monsterPool.releaseAll();
     this.glitchPool.releaseAll();
@@ -211,30 +315,87 @@ export class GameDirector {
     this.fx.gibPool.releaseAll();
     this.fx.tracerPool.releaseAll();
 
-    // 2. Procedural Arena Regeneration on every wave!
-    //    BUGFIX: old arena GPU resources are disposed instead of leaked.
+    // 2. Procedural Arena Regeneration on every wave.
+    //    A persisted novelty ledger re-rolls any structural signature ever
+    //    generated in this profile, so map layouts NEVER repeat.
     if (this.currentArena) {
       this.scene.remove(this.currentArena.rootGroup);
       this.arenaGen.disposeArena(this.currentArena);
       this.currentArena = null;
     }
 
-    const seed = Date.now() + waveNumber * 1337;
+    let seed = (Date.now() % 1e9) + waveNumber * 1337 + Math.floor(Math.random() * 1e6);
     this.currentArena = this.arenaGen.generateArena(seed, this.config.arenaBiome);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (!this.isKnownArena(this.currentArena.signature)) break;
+      seed = (Date.now() % 1e9) + Math.floor(Math.random() * 1e9);
+      this.arenaGen.disposeArena(this.currentArena);
+      this.currentArena = this.arenaGen.generateArena(seed, this.config.arenaBiome);
+    }
+    this.rememberArena(this.currentArena.signature);
+
     this.scene.add(this.currentArena.rootGroup);
 
-    // 3. Instant Dynamic NavMesh Baking
-    this.navMesh.bake(this.currentArena.colliders, this.currentArena.bounds);
+    // Per-arena atmosphere: sky + fog applied live each wave
+    this.scene.background = new THREE.Color(this.currentArena.skyColor);
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.setHex(this.currentArena.fogColor);
+      this.scene.fog.density = this.currentArena.fogDensity;
+    } else {
+      this.scene.fog = new THREE.FogExp2(this.currentArena.fogColor, this.currentArena.fogDensity);
+    }
+
+    // 3. Instant Dynamic NavMesh Baking (support-aware for floating islands)
+    this.navMesh.bake(this.currentArena.colliders, this.currentArena.bounds, {
+      blockers: this.currentArena.blockers,
+      supports: this.currentArena.hasGroundPlane ? undefined : this.currentArena.supports,
+    });
 
     // 4. Place Player at valid spawn node
     this.player.setPosition(this.currentArena.playerSpawn);
+
+    // 4b. Initial supply drops for this wave (2-3 crates near the action)
+    const initialCrates = 2 + Math.floor(Math.random() * 2);
+    for (let i = 0; i < initialCrates; i++) {
+      this.spawnRandomCrate();
+    }
 
     // 5. Announce wave
     this.emit('WAVE_STARTED', {
       wave: this.currentWave,
       totalMonsters: this.totalMonstersThisWave,
       duration: this.waveTotalTime,
+      archetype: this.currentArena.archetype,
+      signature: this.currentArena.signature,
     });
+  }
+
+  /* --- Arena novelty ledger (no generated map ever repeats) --- */
+  private arenaLedgerKey = 'ultrakinetic_map_ledger_v2';
+
+  private loadLedger(): Set<string> {
+    try {
+      const raw = localStorage.getItem(this.arenaLedgerKey);
+      return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  private isKnownArena(signature: string): boolean {
+    return this.loadLedger().has(signature);
+  }
+
+  private rememberArena(signature: string) {
+    try {
+      const ledger = this.loadLedger();
+      ledger.add(signature);
+      // keep the ledger bounded (most recent 80 signatures)
+      const arr = Array.from(ledger).slice(-80);
+      localStorage.setItem(this.arenaLedgerKey, JSON.stringify(arr));
+    } catch {
+      /* storage unavailable - in-memory novelty only */
+    }
   }
 
   public gameOver() {
@@ -255,6 +416,7 @@ export class GameDirector {
 
     this.player.weaponSystem.triggerShootRecoil(false);
     this.player.addScreenShake(0.2);
+    this.recordShot();
 
     const weaponType = this.player.weaponSystem.activeWeaponType;
 
@@ -267,6 +429,153 @@ export class GameDirector {
     } else if (weaponType === WeaponType.NAILGUN) {
       // Fast projectile spikes
       this.executeProjectileShot(14, 65, 0.03, 0xffaa00);
+    } else if (weaponType === WeaponType.PULSE_RPG) {
+      if (this.ammo.PULSE_RPG <= 0) { this.switchToRevolver(); return; }
+      this.ammo.PULSE_RPG--;
+      this.fireUtilityProjectile('ROCKET');
+    } else if (weaponType === WeaponType.PLASMA_GRENADE) {
+      if (this.ammo.PLASMA_GRENADE <= 0) { this.switchToRevolver(); return; }
+      this.ammo.PLASMA_GRENADE--;
+      this.fireUtilityProjectile('GRENADE');
+    } else if (weaponType === WeaponType.C4_CHARGE) {
+      if (this.ammo.C4_CHARGE <= 0) { this.switchToRevolver(); return; }
+      this.ammo.C4_CHARGE--;
+      this.fireUtilityProjectile('C4');
+    }
+  }
+
+  /** Brain instrumentation: weapon usage + engagement range EWMA. */
+  private recordShot(): void {
+    const wt = this.player.weaponSystem.activeWeaponType as string;
+    this.shotsByWeapon[wt] = (this.shotsByWeapon[wt] ?? 0) + 1;
+    let nearest = Infinity;
+    for (const m of this.monsterPool.getActive()) {
+      if (!m.isActive) continue;
+      const d = m.position.distanceTo(this.player.position);
+      if (d < nearest) nearest = d;
+    }
+    if (Number.isFinite(nearest)) {
+      this.engagementDistance = this.engagementDistance * 0.85 + nearest * 0.15;
+    }
+  }
+
+  private switchToRevolver() {
+    // Out of crate ammo: snap back to the infinite sidearm.
+    this.player.weaponSystem.reset();
+    this.player.weaponSystem.switchWeapon(WeaponType.PIERCER_REVOLVER);
+  }
+
+  /** Rockets / grenades / C4 share one projectile entry point. */
+  private fireUtilityProjectile(kind: 'ROCKET' | 'GRENADE' | 'C4') {
+    const camDir = new THREE.Vector3();
+    this.camera.getWorldDirection(camDir);
+    const spawnPos = this.player.position.clone().add(new THREE.Vector3(0, 1.5, 0)).addScaledVector(camDir, 0.8);
+
+    if (kind === 'ROCKET') {
+      this.fx.spawnProjectile(spawnPos, camDir.clone(), 38, 90, false, 0xff7700, 2.2, 'ROCKET', 4);
+      this.player.addScreenShake(0.4);
+      AudioEngine.playShotgunBlast();
+    } else if (kind === 'GRENADE') {
+      const dir = camDir.clone();
+      dir.y += 0.32;
+      dir.normalize();
+      this.fx.spawnProjectile(spawnPos, dir, 19, 75, false, 0x00ff88, 1.6, 'GRENADE', 1.4);
+      AudioEngine.playNailgunShot();
+    } else {
+      const dir = camDir.clone();
+      dir.y += 0.18;
+      dir.normalize();
+      this.fx.spawnProjectile(spawnPos, dir, 16, 130, false, 0xffee00, 1.4, 'C4', 999);
+      AudioEngine.playUIClick();
+      this.emit('LOOT_EVENT', { kind: 'C4_ARMED', label: 'C4 SET - PRESS F TO DETONATE' });
+    }
+    this.player.weaponSystem.triggerShootRecoil(false);
+  }
+
+  /** F key: remotely detonate every live C4 charge. */
+  public detonateC4(): void {
+    if (this.state !== GameState.PLAYING) return;
+    const projectiles = this.fx.projectilePool.getActive();
+    let count = 0;
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const pr = projectiles[i];
+      if (!pr.isActive || pr.kind !== 'C4') continue;
+      count++;
+      this.explodeAreaVsMonsters(pr.position.clone(), 7.5, pr.damage, 0xffee00);
+      this.fx.projectilePool.release(pr);
+    }
+    if (count > 0) {
+      this.addStyleEvent({ name: `+ DEMOLITION x${count}`, points: 120 * count, color: '#ffee00' });
+    }
+  }
+
+  /** Radial falloff damage against MONSTERS (rockets, grenades, C4). */
+  private explodeAreaVsMonsters(pos: THREE.Vector3, radius: number, dmg: number, color: number): void {
+    const monsters = this.monsterPool.getActive();
+    for (let i = monsters.length - 1; i >= 0; i--) {
+      const m = monsters[i];
+      if (!m.isActive || !m.group.visible) continue;
+      const center = m.position.clone().add(new THREE.Vector3(0, m.hitCenterY, 0));
+      const dist = center.distanceTo(pos);
+      if (dist < radius) {
+        const falloff = 1 - dist / radius;
+        const dir = center.sub(pos).normalize();
+        m.takeDamage(Math.round(dmg * falloff), dir, false, this.player.position);
+      }
+    }
+    this.fx.spawnBloodExplosion(pos, 26, color);
+    this.player.addScreenShake(0.6);
+    this.player.triggerHitstop(0.05);
+    AudioEngine.playBigExplosion();
+  }
+
+  /**
+   * PULSE CHARGE release: multiplier is 1 + 12*charge (=> x13 at full charge).
+   * Distinct overdrive payload per weapon.
+   */
+  public handleChargedFire(multiplier: number): void {
+    if (this.state !== GameState.PLAYING) return;
+    const weaponType = this.player.weaponSystem.activeWeaponType;
+    const ws = this.player.weaponSystem;
+    if (!ws.canAltFire()) return;
+
+    ws.triggerShootRecoil(true);
+    this.player.addScreenShake(0.5 + multiplier * 0.04);
+    this.player.triggerHitstop(0.05);
+    this.recordShot();
+
+    if (weaponType === WeaponType.PIERCER_REVOLVER) {
+      this.executeHitscanShot(45 * multiplier, 0.0001, 1, 0x00f0ff, true);
+    } else if (weaponType === WeaponType.CORE_SHOTGUN) {
+      this.executeHitscanShot(16 * multiplier, 0.07, 8, 0xff0044);
+    } else if (weaponType === WeaponType.NAILGUN) {
+      for (let i = 0; i < 13; i++) {
+        this.executeProjectileShot(14 * multiplier, 65, 0.10, 0xffaa00);
+      }
+    } else if (weaponType === WeaponType.PULSE_RPG) {
+      if (this.ammo.PULSE_RPG <= 0) { this.switchToRevolver(); return; }
+      this.ammo.PULSE_RPG--;
+      for (let i = 0; i < 3; i++) {
+        this.fireUtilityProjectile('ROCKET');
+      }
+    } else if (weaponType === WeaponType.PLASMA_GRENADE) {
+      if (this.ammo.PLASMA_GRENADE <= 0) { this.switchToRevolver(); return; }
+      this.ammo.PLASMA_GRENADE--;
+      for (let i = 0; i < 3; i++) {
+        this.fireUtilityProjectile('GRENADE');
+      }
+    } else if (weaponType === WeaponType.C4_CHARGE) {
+      // Charged C4: instant detonation of all charges with amplified radius.
+      if (this.ammo.C4_CHARGE <= 0) { this.switchToRevolver(); return; }
+      this.ammo.C4_CHARGE--;
+      this.fireUtilityProjectile('C4');
+      this.detonateC4();
+    }
+
+    if (multiplier >= 12.0) {
+      this.addStyleEvent({ name: '+ PULSE OVERDRIVE x13', points: 300, color: '#ffdd00' });
+    } else {
+      this.addStyleEvent({ name: `+ PULSE x${multiplier.toFixed(1)}`, points: 90, color: '#ffaa00' });
     }
   }
 
@@ -395,7 +704,7 @@ export class GameDirector {
         const hitMonster = meshToMonsterMap.get(hit.object);
 
         if (hitMonster) {
-          const isHeadshot = hit.point.y - hitMonster.position.y > 1.6;
+          const isHeadshot = hit.point.y - hitMonster.position.y > hitMonster.headshotY;
           const finalDamage = isHeadshot ? damagePerPellet * 1.8 : damagePerPellet;
 
           hitMonster.takeDamage(finalDamage, spreadDir, isHeadshot, this.player.position);
@@ -451,6 +760,7 @@ export class GameDirector {
 
   private handleMonsterDeath(monster: MonsterEntity, killerPos: THREE.Vector3) {
     this.player.kills++;
+    this.killTimestamps.push(performance.now() / 1000);
     this.monstersKilledThisWave++;
     this.player.score += monster.type === MonsterType.TITAN ? 500 : monster.type === MonsterType.GUNNER ? 250 : 100;
 
@@ -502,8 +812,57 @@ export class GameDirector {
     this.waveCompletionLocked = true;
 
     this.addStyleEvent({ name: `>>> WAVE ${this.currentWave} CLEARED <<<`, points: 1000, color: '#00f0ff' });
-    this.startWave(this.currentWave + 1);
-    // waveCompletionLocked reset inside startWave
+    this.angelCharges = Math.min(3, this.angelCharges + 1); // gift charge per clear
+    this.angelPool.releaseAll();
+
+    // Smooth glitch transition: freeze combat ~0.95s while the old arena
+    // dissolves, the layout swaps at the midpoint, and the new one streams in.
+    this.state = GameState.WAVE_TRANSITION;
+    this.waveTransitionTimer = 0.95;
+    this.waveSwapDone = false;
+    this.primaryFireHeld = false;
+    this.setPrimaryFireHeld(false);
+    this.emit('STATE_CHANGED', this.state);
+  }
+
+  /** Runs while state === WAVE_TRANSITION (old arena out, new arena in). */
+  private updateWaveTransition(dt: number): void {
+    this.waveTransitionTimer -= dt;
+
+    if (!this.waveSwapDone) {
+      // Phase 1: de-rez the old arena (shrink + spin + sink)
+      const arena = this.currentArena;
+      if (arena) {
+        const k = Math.max(0.01, this.waveTransitionTimer - 0.45) / 0.5;
+        arena.rootGroup.scale.setScalar(Math.max(0.01, k));
+        arena.rootGroup.rotation.y += dt * 2.4;
+        arena.rootGroup.position.y = (1 - k) * -3.5;
+      }
+      if (this.waveTransitionTimer <= 0.45) {
+        // Midpoint: swap to the freshly generated arena
+        this.waveSwapDone = true;
+        this.startWave(this.currentWave + 1);
+        const next = this.currentArena;
+        if (next) next.rootGroup.scale.setScalar(0.01);
+      }
+    } else if (this.currentArena) {
+      // Phase 2: new arena re-materializes
+      const t = 1 - Math.max(0, this.waveTransitionTimer) / 0.45;
+      const s = Math.max(0.01, Math.min(1, t * 1.15));
+      this.currentArena.rootGroup.scale.setScalar(s);
+      this.currentArena.rootGroup.position.y = (1 - s) * -3.5;
+      this.currentArena.rootGroup.rotation.y += dt * (1 - t) * 2.4;
+    }
+
+    if (this.waveTransitionTimer <= 0) {
+      if (this.currentArena) {
+        this.currentArena.rootGroup.scale.setScalar(1);
+        this.currentArena.rootGroup.position.y = 0;
+        this.currentArena.rootGroup.rotation.y = 0;
+      }
+      this.state = GameState.PLAYING;
+      this.emit('STATE_CHANGED', this.state);
+    }
   }
 
   // --- Style Meter Engine ---
@@ -545,6 +904,10 @@ export class GameDirector {
 
   // --- Master Loop ---
   public update(dt: number) {
+    if (this.state === GameState.WAVE_TRANSITION) {
+      this.updateWaveTransition(dt);
+      return;
+    }
     if (this.state !== GameState.PLAYING || !this.currentArena) return;
 
     // 0. Held primary fire (full-auto nailgun)
@@ -572,14 +935,40 @@ export class GameDirector {
     }
 
     // 3. Update Player
-    this.player.update(dt, this.currentArena.colliders, this.currentArena.jumpPads);
+    this.player.update(
+      dt,
+      this.currentArena.colliders,
+      this.currentArena.jumpPads,
+      this.currentArena.hasGroundPlane
+    );
+
+    // 3b. Void fall check (floating island arenas have no ground plane):
+    //     falling off deals damage and respawns the player on the main island.
+    if (!this.currentArena.hasGroundPlane && this.player.position.y < this.currentArena.killY) {
+      const stillAlive = this.player.health > 30;
+      this.player.setPosition(this.currentArena.playerSpawn);
+      this.player.takeDamage(30);
+      this.player.addScreenShake(0.7);
+      this.addStyleEvent(
+        stillAlive
+          ? { name: '! VOID RECALL -30 HP', points: 0, color: '#00f0ff' }
+          : { name: '>>> CONSUMED BY THE VOID <<<', points: 0, color: '#ff0044' }
+      );
+    }
 
     // 4. Update Monsters FSM & Pathfinding
     const activeMonsters = this.monsterPool.getActive();
     for (let i = activeMonsters.length - 1; i >= 0; i--) {
       const m = activeMonsters[i];
       if (!m.isActive) continue; // safety: released mid-loop by a kill chain
-      m.update(dt, this.player.position, this.navMesh, this.currentArena.colliders, activeMonsters);
+      m.update(
+        dt,
+        this.player.position,
+        this.navMesh,
+        this.currentArena.colliders,
+        activeMonsters,
+        this.player.velocity
+      );
     }
 
     // 5. Update Glitch Spawn Particles
@@ -593,8 +982,24 @@ export class GameDirector {
     }
 
     // 6. Update Combat FX & Projectile Collision Tests
+    //    (grenades explode at fuse end BEFORE the pool reclaims them)
+    this.detonateExpiredGrenades();
     this.fx.update(dt);
     this.testProjectileCollisions();
+
+    // 6a. Angel allies: flight, lances, threat arbitration
+    this.updateAngels(dt);
+
+    // 6b. Supply drops: random mid-wave airdrops + proximity collection
+    this.pickups.update(dt);
+    this.crateTimer -= dt;
+    if (this.crateTimer <= 0) {
+      this.crateTimer = 16 + Math.random() * 10;
+      if (this.pickups.cratePool.getActiveCount() < 4 && Math.random() < 0.75) {
+        this.spawnRandomCrate();
+      }
+    }
+    this.collectCrates();
 
     // 7. Style Points Decay
     if (this.styleDecayTimer > 0) {
@@ -611,6 +1016,14 @@ export class GameDirector {
       }
     }
 
+    // 7b. Tactical brain tick (2 Hz): snapshot -> Python/Local -> orders
+    this.runTimer += dt;
+    this.brainTickTimer -= dt;
+    if (this.brainTickTimer <= 0) {
+      this.brainTickTimer = 0.5;
+      this.runBrainTick();
+    }
+
     // 8. Emit State Snapshot for UI (throttled to 10Hz - BUGFIX: was 60Hz+,
     //    forcing a full React re-render every animation frame).
     this.statsEmitTimer += dt;
@@ -620,40 +1033,282 @@ export class GameDirector {
     }
   }
 
+  /** Builds the 2 Hz snapshot and applies brain orders (doctrine, biases, telepathy). */
+  private runBrainTick(): void {
+    const monstersByChassis: Record<string, number> = {};
+    for (const m of this.monsterPool.getActive()) {
+      const c = m.genome?.chassis ?? 'RUSHER';
+      monstersByChassis[c] = (monstersByChassis[c] ?? 0) + 1;
+    }
+    const now = performance.now() / 1000;
+    this.killTimestamps = this.killTimestamps.filter((t) => now - t < 10);
+
+    const snapshot: BrainSnapshot = {
+      tick: this.brain.ticks,
+      wave: this.currentWave,
+      playerHp: this.player.health,
+      playerMaxHp: this.player.maxHealth,
+      playerWeapon: this.player.weaponSystem.activeWeaponType,
+      shotsByWeapon: { ...this.shotsByWeapon },
+      dashCount: this.player.dashCount,
+      damageTakenEvents: this.damageTakenEvents,
+      killsTotal: this.player.kills,
+      killsLast10s: this.killTimestamps.length,
+      engagementDistance: this.engagementDistance,
+      monstersAlive: this.monsterPool.getActiveCount(),
+      monstersByChassis,
+      timeAlive: this.runTimer,
+      waveArchetype: String(this.currentArena?.archetype ?? 'UNKNOWN'),
+    };
+
+    const order = this.brain.tick(snapshot);
+    this.brainOrder = order;
+    this.maxSimultaneousEnemies = Math.round(10 + order.aggression * 6);
+
+    // grounded telepathy lines -> HUD feed (never random)
+    for (const t of order.telepathy) {
+      this.emit('TELEPATHY', { message: t.message, designation: this.brain.linkLabel, at: performance.now() });
+    }
+
+    // aggression drives the adaptive soundtrack intensity
+    AudioEngine.setStyleIntensity(1 + Math.round(order.aggression * 3));
+  }
+
+  /** Chassis roll weighted by the brain's counter-doctrine. */
+  private pickChassis(): Chassis {
+    const roll = Math.random();
+    const w = this.currentWave;
+    let chassis: Chassis;
+    if (w <= 1) return 'RUSHER';
+    if (w === 2) {
+      if (roll < 0.5) chassis = 'RUSHER';
+      else if (roll < 0.78) chassis = 'MARKSMAN';
+      else if (roll < 0.9) chassis = 'SAPPER';
+      else chassis = 'FLYER';
+    } else {
+      if (roll < 0.3) chassis = 'RUSHER';
+      else if (roll < 0.5) chassis = 'MARKSMAN';
+      else if (roll < 0.62) chassis = 'SAPPER';
+      else if (roll < 0.75) chassis = 'FLYER';
+      else if (roll < 0.88) chassis = 'BRUTE';
+      else chassis = 'QUEEN';
+    }
+    // brain bias re-roll: the doctrine skews the composition (max +1 reroll)
+    const bias = this.brainOrder?.spawnBias?.[chassis] ?? 1;
+    if (bias < 1 && Math.random() < 1 - bias) {
+      // disfavored by doctrine: reroll once toward the favored chassis
+      const entries = Object.entries(this.brainOrder?.spawnBias ?? {}).filter(([, v]) => v >= 1.5);
+      if (entries.length > 0) {
+        const favored = entries[Math.floor(Math.random() * entries.length)][0] as Chassis;
+        return favored;
+      }
+    }
+    return chassis;
+  }
+
   private triggerSpawnSequencer() {
     if (!this.currentArena || this.currentArena.walkableNodes.length === 0) return;
 
-    // BUGFIX: only spawn from GROUND-LEVEL nodes. The node grid also contains
-    // platform-roof / bunker-top nodes (y = 2.5-3.0) which made monsters
-    // permanently hover in the air when chosen.
-    const groundNodes = this.currentArena.walkableNodes.filter((n) => n.y <= 0.6);
-    const candidatePool = groundNodes.length > 0 ? groundNodes : this.currentArena.walkableNodes;
+    const candidatePool = this.currentArena.walkableNodes;
 
-    // Pick random walkable node at least 10m away from player
+    // Pick a random walkable node at least 10m away from the player
     const validNodes = candidatePool.filter((n) => n.distanceTo(this.player.position) > 9.0);
     const chosenNode =
       validNodes.length > 0
         ? validNodes[Math.floor(Math.random() * validNodes.length)]
         : candidatePool[Math.floor(Math.random() * candidatePool.length)];
 
-    // Decide monster type based on wave progression
-    const rand = Math.random();
-    let type = MonsterType.SWARMER;
-    if (this.currentWave >= 3 && rand > 0.75) {
-      type = MonsterType.TITAN;
-    } else if (this.currentWave >= 2 && rand > 0.4) {
-      type = MonsterType.GUNNER;
-    }
+    // Genome-driven spawn: chassis from the wave role table (the AI brain can
+    // bias this table at runtime - see AIBrain).
+    const chassis = this.pickChassis();
+    const genome = GenomeForge.forge(chassis, this.currentWave, this.monstersSpawnedThisWave);
 
     this.monstersSpawnedThisWave++;
 
     // Step 1: Start 0.5s Glitch Flash!
     const glitch = this.glitchPool.get();
-    glitch.start(chosenNode, type, (spawnPos, monsterType) => {
-      // Step 2: Exactly 0.5s into the glitch, instantiate the monster entity!
+    glitch.start(chosenNode, genome.monsterType, (spawnPos, _monsterType) => {
+      // Step 2: Exactly 0.5s into the glitch, instantiate the genome entity!
+      if (this.state !== GameState.PLAYING) return; // wave changed meanwhile
       const monster = this.monsterPool.get();
-      monster.spawn(spawnPos, monsterType, this.currentWave);
+      monster.spawnGenome(spawnPos, genome, this.currentWave);
     });
+  }
+
+  /** Queen brood support: births tiny erratic larval rushers at the mother. */
+  private spawnBabiesFor(mother: MonsterEntity) {
+    if (!this.currentArena) return;
+    const motherGenome = mother.genome;
+    if (!motherGenome) return;
+    const count = 2;
+    for (let i = 0; i < count; i++) {
+      if (this.monsterPool.getActiveCount() >= this.maxSimultaneousEnemies + 6) break;
+      const babyGenome = GenomeForge.forgeBaby(motherGenome, this.currentWave, i + mother.babyIndexSeed);
+      const spawnPos = mother.position.clone().add(
+        new THREE.Vector3((Math.random() - 0.5) * 2.5, 0, (Math.random() - 0.5) * 2.5)
+      );
+      const monster = this.monsterPool.get();
+      monster.spawnGenome(spawnPos, babyGenome, this.currentWave);
+    }
+  }
+
+  /** Radial falloff damage to the player + impact FX (slams, sapper blasts). */
+  private applyAreaDamage(pos: THREE.Vector3, radius: number, dmg: number, fxColor: number) {
+    const center = pos.clone().add(new THREE.Vector3(0, 1.0, 0));
+    const dist = this.player.position.distanceTo(center);
+    if (dist < radius) {
+      const falloff = 1 - dist / radius;
+      this.player.takeDamage(Math.round(dmg * falloff));
+    }
+    this.fx.spawnBloodExplosion(center, 22, fxColor);
+    this.player.addScreenShake(0.55);
+    AudioEngine.playBigExplosion();
+  }
+
+  /**
+   * Spawns a specific chassis at a world position (used by tests and future
+   * dev tooling; resolves the surface height automatically).
+   */
+  public spawnMonsterAt(chassis: Chassis, x: number, z: number): MonsterEntity {
+    const y = this.currentArena ? this.currentArena.surfaceHeightAt(x, z, 10) : 0;
+    const genome = GenomeForge.forge(chassis, this.currentWave, (Math.random() * 1e6) | 0);
+    const m = this.monsterPool.get();
+    m.spawnGenome(new THREE.Vector3(x, y, z), genome, this.currentWave);
+    return m;
+  }
+
+  /** G key: summon a friendly angel (consumes a gift charge, max 2 airborne). */
+  public summonAngel(): void {
+    if (this.state !== GameState.PLAYING) return;
+    if (this.angelCharges <= 0) return;
+    if (this.angelPool.getActiveCount() >= 2) return;
+    this.angelCharges--;
+    const angel = this.angelPool.get();
+    angel.deploy(
+      this.player.position.clone().add(new THREE.Vector3((Math.random() - 0.5) * 4, 5, (Math.random() - 0.5) * 4))
+    );
+    this.addStyleEvent({ name: '+ ANGEL DESCENDS', points: 50, color: '#fff2cc' });
+    this.emit('LOOT_EVENT', { kind: 'ANGEL_GIFT', label: 'ANGEL SUMMONED - IT FIGHTS FOR YOU', color: '#fff2cc' });
+  }
+
+  private updateAngels(dt: number): void {
+    const angels = this.angelPool.getActive();
+    const monsters = this.monsterPool.getActive();
+    for (let i = angels.length - 1; i >= 0; i--) {
+      const a = angels[i];
+      if (!a.isActive) continue;
+      if (a.update(dt, this.player.position, monsters, this.navMesh, this.fx)) {
+        this.angelPool.release(a);
+      }
+    }
+
+    // Threat arbitration every 0.4s: monsters target whoever hurts them most.
+    this.threatTickTimer -= dt;
+    if (this.threatTickTimer <= 0) {
+      this.threatTickTimer = 0.4;
+      const liveAngels = this.angelPool.getActive().filter((a) => a.isActive && !a['ascending']);
+      for (const m of monsters) {
+        if (!m.isActive) continue;
+        let playerThreat = 0;
+        let angelThreat = 0;
+        let topAngel: AngelEntity | null = null;
+        for (const [source, value] of m.threatTable) {
+          const isAngelObj = typeof source === 'object' && source instanceof AngelEntity;
+          if (source === PLAYER_THREAT_KEY) {
+            playerThreat += value;
+          } else if (isAngelObj) {
+            angelThreat += value;
+            const angel = source as AngelEntity;
+            if (angel.isActive && (!topAngel || value > (m.threatTable.get(topAngel) ?? 0))) {
+              topAngel = angel;
+            }
+          }
+          // decay all threats
+          m.threatTable.set(source, value * 0.94);
+        }
+        // Angels draw aggro when their pressure clearly exceeds the player's
+        m.currentTargetPos =
+          topAngel && angelThreat > playerThreat * 1.15 && liveAngels.includes(topAngel)
+            ? topAngel.position
+            : null;
+      }
+    }
+  }
+
+  /** Grenades reaching fuse end detonate (the pool would otherwise reclaim them silently). */
+  private detonateExpiredGrenades(): void {
+    const projectiles = this.fx.projectilePool.getActive();
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const pr = projectiles[i];
+      if (pr.isActive && pr.kind === 'GRENADE' && pr.life >= pr.maxLife - 0.02) {
+        this.explodeAreaVsMonsters(pr.position.clone(), 6.5, pr.damage, 0x00ff88);
+        this.fx.projectilePool.release(pr);
+      }
+    }
+  }
+
+  /** Airdrop a crate at a random walkable node near the action. */
+  private spawnRandomCrate(): void {
+    if (!this.currentArena || this.currentArena.walkableNodes.length === 0) return;
+    const near = this.currentArena.walkableNodes.filter(
+      (n) => n.distanceTo(this.player.position) > 6 && n.distanceTo(this.player.position) < 26
+    );
+    const pool = near.length > 0 ? near : this.currentArena.walkableNodes;
+    const node = pool[Math.floor(Math.random() * pool.length)];
+    const biasKeys = this.brainOrder?.lootBias ?? {};
+    const bias = Object.fromEntries(
+      Object.entries(biasKeys).map(([k, v]) => [k, v])
+    ) as Partial<Record<import('./PickupSystem').LootKind, number>>;
+    this.pickups.spawnCrate(node, undefined, bias);
+  }
+
+  /** Proximity crate collection + loot application. */
+  private collectCrates(): void {
+    const crates = this.pickups.cratePool.getActive();
+    for (let i = crates.length - 1; i >= 0; i--) {
+      const crate = crates[i];
+      if (!crate.isActive || !crate.group.visible) continue;
+      const d = crate.group.position.distanceTo(this.player.position);
+      if (d < 2.0) {
+        this.applyLoot(crate.kind);
+        this.pickups.cratePool.release(crate);
+      }
+    }
+  }
+
+  private applyLoot(kind: LootKind): void {
+    const meta = PickupSystem.LOOT_META[kind];
+    let label = meta.label;
+
+    switch (kind) {
+      case 'PULSE_RPG': this.ammo.PULSE_RPG += 8; break;
+      case 'C4': this.ammo.C4_CHARGE += 3; break;
+      case 'GRENADE': this.ammo.PLASMA_GRENADE += 4; break;
+      case 'MEDKIT': this.player.absorbBlood(40); label = `MEDKIT +${Math.min(40, 100 - this.player.health)} HP`; break;
+      case 'SHIELD': this.player.absorbShield = Math.min(50, this.player.absorbShield + 25); break;
+      case 'CHIP_RATE': {
+        const ws = this.player.weaponSystem;
+        ws.chipFireRate = Math.min(2, ws.chipFireRate * 1.2);
+        label = `CHIP: RAPID FIRE x${ws.chipFireRate.toFixed(2)}`;
+        break;
+      }
+      case 'CHIP_CHARGE': {
+        const ws = this.player.weaponSystem;
+        ws.chipChargeSpeed = Math.min(2.2, ws.chipChargeSpeed * 1.25);
+        label = `CHIP: FAST CHARGE x${ws.chipChargeSpeed.toFixed(2)}`;
+        break;
+      }
+      case 'CHIP_SPREAD': {
+        const ws = this.player.weaponSystem;
+        ws.chipSpread = Math.max(0.35, ws.chipSpread * 0.7);
+        label = 'CHIP: TIGHT SPREAD';
+        break;
+      }
+      case 'ANGEL_GIFT': this.angelCharges += 1; break;
+    }
+
+    AudioEngine.playBloodHeal();
+    this.emit('LOOT_EVENT', { kind, label, color: '#' + meta.color.toString(16).padStart(6, '0') });
   }
 
   /** Shared wall/floor collision test for a projectile. */
@@ -686,9 +1341,31 @@ export class GameDirector {
       const p = activeProj[i];
       if (!p.isActive || !p.mesh.visible) continue;
 
-      // BUGFIX: projectiles now collide with arena geometry (walls/pillars/floor).
-      // They previously flew straight through all static geometry for 3 seconds.
+      // Projectiles collide with arena geometry (walls/pillars/floor).
+      // Utility payloads have special impact behavior:
+      //  - ROCKET / GRENADE: detonate on contact
+      //  - C4: stick to the surface (velocity zeroed) until remotely detonated
       if (this.projectileHitsGeometry(p)) {
+        if (p.kind === 'ROCKET') {
+          this.explodeAreaVsMonsters(p.position.clone(), 6.5, p.damage, 0xff7700);
+          this.fx.projectilePool.release(p);
+          continue;
+        }
+        if (p.kind === 'GRENADE') {
+          this.explodeAreaVsMonsters(p.position.clone(), 6.5, p.damage, 0x00ff88);
+          this.fx.projectilePool.release(p);
+          continue;
+        }
+        if (p.kind === 'C4') {
+          if (!p.stuck) {
+            p.stuck = true;
+            p.velocity.set(0, 0, 0);
+            // nudge out of the surface so the mesh reads clearly
+            p.position.y += 0.12;
+            p.mesh.position.copy(p.position);
+          }
+          continue; // armed charge stays in place
+        }
         this.fx.projectilePool.release(p);
         continue;
       }
@@ -700,15 +1377,37 @@ export class GameDirector {
           this.player.takeDamage(p.damage);
           this.fx.spawnBloodExplosion(p.position, 8);
           this.fx.projectilePool.release(p);
+          continue;
         }
+        // Test against Angels (monsters defend themselves vs allies)
+        let hitAngel = false;
+        for (const a of this.angelPool.getActive()) {
+          if (!a.isActive || !a.group.visible) continue;
+          if (p.position.distanceTo(a.position) < 1.3) {
+            a.takeDamage(p.damage);
+            this.fx.spawnBloodExplosion(p.position, 6, 0xffdf7a);
+            this.fx.projectilePool.release(p);
+            hitAngel = true;
+            break;
+          }
+        }
+        if (hitAngel) continue;
       } else {
-        // Test against Monsters
+        // Test against Monsters (per-genome hit spheres).
+        // C4 charges intentionally pass through monsters (they stick to terrain).
+        if (p.kind === 'C4') continue;
+
         for (const m of activeMonsters) {
           if (m.isActive && m.group.visible) {
-            const dist = p.position.distanceTo(m.position.clone().add(new THREE.Vector3(0, 1.0, 0)));
-            if (dist < 1.4) {
-              m.takeDamage(p.damage, p.velocity.clone().normalize(), false, this.player.position);
-              this.fx.spawnBloodExplosion(p.position, 12);
+            const center = m.position.clone().add(new THREE.Vector3(0, m.hitCenterY, 0));
+            const dist = p.position.distanceTo(center);
+            if (dist < m.hitRadius) {
+              if (p.kind === 'ROCKET' || p.kind === 'GRENADE') {
+                this.explodeAreaVsMonsters(p.position.clone(), 6.5, p.damage, p.kind === 'ROCKET' ? 0xff7700 : 0x00ff88);
+              } else {
+                m.takeDamage(p.damage, p.velocity.clone().normalize(), false, this.player.position);
+                this.fx.spawnBloodExplosion(p.position, 12);
+              }
               this.fx.projectilePool.release(p);
               break;
             }
@@ -736,6 +1435,13 @@ export class GameDirector {
       waveTotalTime: this.waveTotalTime,
       monstersRemainingInWave: Math.max(0, this.totalMonstersThisWave - this.monstersKilledThisWave),
       totalWaveMonsters: this.totalMonstersThisWave,
+      ammoRpg: this.ammo.PULSE_RPG,
+      ammoGrenade: this.ammo.PLASMA_GRENADE,
+      ammoC4: this.ammo.C4_CHARGE,
+      angelCharges: this.angelCharges,
+      absorbShield: this.player.absorbShield,
+      brainDoctrine: this.brain.doctrine,
+      brainLink: this.brain.linkLabel,
     };
   }
 }

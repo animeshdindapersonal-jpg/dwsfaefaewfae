@@ -17,12 +17,19 @@ export enum WeaponType {
   PIERCER_REVOLVER = 'PIERCER_REVOLVER',
   CORE_SHOTGUN = 'CORE_SHOTGUN',
   NAILGUN = 'NAILGUN',
+  PULSE_RPG = 'PULSE_RPG',       // crate weapon: rocket with splash
+  PLASMA_GRENADE = 'PLASMA_GRENADE', // crate weapon: arcing AoE throw
+  C4_CHARGE = 'C4_CHARGE',       // crate weapon: sticky remote charge (F)
 }
 
 export enum MonsterType {
-  SWARMER = 'SWARMER', // Fast melee husk
-  GUNNER = 'GUNNER',   // Tactical ranged shooter
-  TITAN = 'TITAN',     // Heavy brute tank
+  SWARMER = 'SWARMER', // Melee rusher chassis (zigzag + lunge)
+  GUNNER = 'GUNNER',   // Marksman chassis (strafes, predictive aim)
+  TITAN = 'TITAN',     // Brute chassis (slam AOE + enrage)
+  WYVERN = 'WYVERN',   // Flying chassis (orbits at altitude, fireball bursts)
+  SAPPER = 'SAPPER',   // Creeper chassis (sneaks, arms, detonates)
+  QUEEN = 'QUEEN',     // Brood chassis (births baby monsters)
+  BABY = 'BABY',       // Larval rusher (tiny, fast, erratic)
 }
 
 export enum MonsterState {
@@ -49,8 +56,20 @@ export interface GameConfig {
   initialMonstersCount: number; // Configurable from UI (e.g., 5 - 60)
   monsterScalingPerWave: number; // Multiplier per new wave
   difficulty: 'CASUAL' | 'STANDARD' | 'VIOLENT';
-  arenaBiome: 'BRUTALIST' | 'CYBER_VOID' | 'BLOOD_FORGE' | 'NEON_MATRIX';
+  arenaBiome: ArenaBiome;
 }
+
+/**
+ * Environment classes produced by the generative map grammar.
+ * AUTO = the system picks (with novelty guarantees) a fresh class every wave.
+ */
+export type ArenaBiome =
+  | 'AUTO'
+  | 'FLOATING_ISLES' // bright, open sky, no walls - fall off into the void
+  | 'TITAN_YARD' // enclosed industrial ziggurat arena
+  | 'HELIX_RING' // circular arena, spiral steps around a central spire
+  | 'MAGMA_SPINE' // ridgeline arena with lava glow
+  | 'GLASS_LABYRINTH'; // emissive maze arena
 
 export interface AudioSettings {
   masterVolume: number;
@@ -122,6 +141,14 @@ export interface PlayerStats {
   waveTotalTime: number;
   monstersRemainingInWave: number;
   totalWaveMonsters: number;
+  // v2 systems surfaced to the HUD
+  ammoRpg: number;
+  ammoGrenade: number;
+  ammoC4: number;
+  angelCharges: number;
+  absorbShield: number;
+  brainDoctrine: string;
+  brainLink: string;
 }
 
 export interface BoundingBox {
