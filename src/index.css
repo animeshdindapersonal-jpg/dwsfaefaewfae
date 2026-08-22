@@ -1,0 +1,236 @@
+@import "tailwindcss";
+
+/* ============================================================
+   CUSTOM CYBER CURSORS (SVG data-URI, zero network dependencies)
+   - default: neon cyan reticle with red core
+   - hover/target: red lock-on ring (buttons, sliders, links)
+   ============================================================ */
+:root {
+  --cursor-default: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='5.5' fill='none' stroke='%2300f0ff' stroke-width='1.6' opacity='0.95'/%3E%3Ccircle cx='12' cy='12' r='1.9' fill='%23ff0044'/%3E%3Cpath d='M12 1v5M12 18v5M1 12h5M18 12h5' stroke='%2300f0ff' stroke-width='1.8'/%3E%3C/svg%3E") 12 12, crosshair;
+  --cursor-hover: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'%3E%3Ccircle cx='14' cy='14' r='11.5' fill='none' stroke='%2300f0ff' stroke-width='1' opacity='0.55'/%3E%3Ccircle cx='14' cy='14' r='7.5' fill='none' stroke='%23ff0044' stroke-width='2'/%3E%3Ccircle cx='14' cy='14' r='2.4' fill='%23ff0044'/%3E%3Cpath d='M14 1v6M14 21v6M1 14h6M21 14h6' stroke='%23ff0044' stroke-width='2.2'/%3E%3C/svg%3E") 14 14, pointer;
+  --cursor-kill: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'%3E%3Cpath d='M5 5l18 18M23 5L5 23' stroke='%23ff0044' stroke-width='2.4'/%3E%3Ccircle cx='14' cy='14' r='9' fill='none' stroke='%23ff2a2a' stroke-width='1.4' opacity='0.7'/%3E%3C/svg%3E") 14 14, crosshair;
+}
+
+body, .custom-cursor {
+  cursor: var(--cursor-default);
+}
+
+button, a, input, select, label, [role='button'], .cursor-hover {
+  cursor: var(--cursor-hover);
+}
+
+.cursor-kill {
+  cursor: var(--cursor-kill);
+}
+
+
+@layer base {
+  body {
+    font-family: 'Chakra Petch', sans-serif;
+    background-color: #050508;
+    color: #e2e8f0;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+.font-mono-code {
+  font-family: 'Share Tech Mono', monospace;
+}
+
+.font-pixel {
+  font-family: 'VT323', monospace;
+}
+
+/* CRT and Scanlines overlay */
+.scanlines {
+  background: linear-gradient(
+    rgba(18, 16, 16, 0) 50%, 
+    rgba(0, 0, 0, 0.4) 50%
+  ), linear-gradient(
+    90deg,
+    rgba(255, 0, 0, 0.03),
+    rgba(0, 255, 0, 0.01),
+    rgba(0, 0, 255, 0.03)
+  );
+  background-size: 100% 3px, 6px 100%;
+  pointer-events: none;
+}
+
+/* Chromatic Aberration FX */
+.chromatic-aberration {
+  text-shadow: -2px 0 rgba(255, 0, 50, 0.75), 2px 0 rgba(0, 220, 255, 0.75);
+}
+
+.chromatic-box {
+  box-shadow: -2px 0 0 rgba(255, 0, 50, 0.4), 2px 0 0 rgba(0, 220, 255, 0.4);
+}
+
+/* Glitch Animations */
+@keyframes glitch-anim {
+  0% {
+    clip-path: inset(40% 0 61% 0);
+    transform: skew(0.3deg);
+  }
+  20% {
+    clip-path: inset(92% 0 1% 0);
+    transform: skew(-0.8deg);
+  }
+  40% {
+    clip-path: inset(10% 0 85% 0);
+    transform: skew(0.5deg);
+  }
+  60% {
+    clip-path: inset(65% 0 20% 0);
+    transform: skew(-0.3deg);
+  }
+  80% {
+    clip-path: inset(25% 0 58% 0);
+    transform: skew(0.7deg);
+  }
+  100% {
+    clip-path: inset(80% 0 5% 0);
+    transform: skew(0deg);
+  }
+}
+
+.glitch-effect {
+  position: relative;
+}
+
+.glitch-effect::before,
+.glitch-effect::after {
+  content: attr(data-text);
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.glitch-effect::before {
+  left: 2px;
+  text-shadow: -2px 0 #ff003c;
+  clip-path: inset(24% 0 29% 0);
+  animation: glitch-anim 2.5s infinite linear alternate-reverse;
+}
+
+.glitch-effect::after {
+  left: -2px;
+  text-shadow: -2px 0 #00f0ff;
+  clip-path: inset(54% 0 21% 0);
+  animation: glitch-anim 2s infinite linear alternate;
+}
+
+/* Custom Cyberpunk Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #09090f;
+}
+::-webkit-scrollbar-thumb {
+  background: #ff0055;
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #00f0ff;
+}
+
+/* Health and blood vignette */
+.blood-vignette {
+  box-shadow: inset 0 0 100px rgba(255, 0, 0, 0.6), inset 0 0 40px rgba(180, 0, 0, 0.8);
+}
+
+.hitstop-flash {
+  animation: flash-white 0.08s ease-out;
+}
+
+@keyframes flash-white {
+  0% { background-color: rgba(255, 255, 255, 0.4); }
+  100% { background-color: transparent; }
+}
+
+/* BUGFIX: GameOverModal referenced `animate-fade-in`, which was never defined -
+   the class silently did nothing. */
+@keyframes fade-in {
+  0% { opacity: 0; transform: scale(0.96); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+.animate-fade-in {
+  animation: fade-in 0.25s ease-out both;
+}
+
+/* ============================================================
+   v2 UI: wave glitch transition, telepathy feed, loot toasts
+   ============================================================ */
+@keyframes wave-glitch-bars {
+  0% { transform: translateY(0) scaleY(1); opacity: 0.9; }
+  20% { transform: translateY(-8px) scaleY(1.4); opacity: 0.6; }
+  40% { transform: translateY(10px) scaleY(0.7); opacity: 1; }
+  60% { transform: translateY(-4px) scaleY(1.6); opacity: 0.5; }
+  80% { transform: translateY(6px) scaleY(0.9); opacity: 0.9; }
+  100% { transform: translateY(0) scaleY(1); opacity: 0.7; }
+}
+
+.wave-glitch-overlay {
+  background:
+    repeating-linear-gradient(0deg, rgba(0, 240, 255, 0.06) 0 2px, transparent 2px 6px),
+    repeating-linear-gradient(90deg, rgba(255, 0, 60, 0.05) 0 3px, transparent 3px 9px),
+    rgba(2, 2, 8, 0.86);
+  animation: wave-glitch-bars 0.24s infinite linear;
+  backdrop-filter: saturate(2) contrast(1.2);
+}
+
+.wave-glitch-bars {
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent 0 38px,
+    rgba(255, 255, 255, 0.05) 38px 40px,
+    transparent 40px 96px,
+    rgba(0, 240, 255, 0.08) 96px 100px
+  );
+  animation: wave-glitch-bars 0.31s infinite linear reverse;
+}
+
+.telepathy-line {
+  animation: telepathy-in 0.18s steps(3) both;
+  text-shadow: 0 0 6px rgba(180, 77, 255, 0.6);
+}
+
+@keyframes telepathy-in {
+  0% { transform: translateX(-14px); opacity: 0; clip-path: inset(0 60% 0 0); }
+  50% { transform: translateX(6px); opacity: 1; clip-path: inset(0 20% 0 0); }
+  100% { transform: translateX(0); opacity: 1; clip-path: inset(0 0 0 0); }
+}
+
+.loot-toast {
+  animation: loot-pop 0.2s ease-out both, loot-fade 0.6s ease-in 2.4s both;
+  text-shadow: 0 0 8px currentColor;
+}
+
+@keyframes loot-pop {
+  0% { transform: translateY(-14px) scale(0.9); opacity: 0; }
+  100% { transform: translateY(0) scale(1); opacity: 1; }
+}
+
+@keyframes loot-fade {
+  to { opacity: 0; transform: translateY(8px); }
+}
+
+.charge-arc-full {
+  animation: charge-arc-pulse 0.12s infinite alternate;
+  filter: drop-shadow(0 0 6px #ff4400);
+}
+
+@keyframes charge-arc-pulse {
+  from { transform: scale(1); }
+  to { transform: scale(1.12); }
+}

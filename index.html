@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>ULTRAKINETIC // 3D ARENA SHOOTER</title>
+    <meta name="description" content="High-octane stylized retro 3D FPS arena shooter inspired by ULTRAKILL, with a Python-powered tactical AI brain." />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,400;0,600;0,700;1,700&family=Share+Tech+Mono&family=VT323&display=swap" rel="stylesheet">
+    <!-- PyScript runtime: hosts the Python tactical brain (ai/brain.py).
+         If the CDN is unreachable, the game's built-in TypeScript LocalBrain
+         takes over automatically - the game is always playable. -->
+    <link rel="stylesheet" href="https://pyscript.net/releases/2025.2.1/core.css">
+    <script type="module" src="https://pyscript.net/releases/2025.2.1/core.js"></script>
+    <script type="py" src="./ai/brain.py" config="./pyscript.json"></script>
+  </head>
+  <body class="bg-black text-white antialiased overflow-hidden select-none">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
